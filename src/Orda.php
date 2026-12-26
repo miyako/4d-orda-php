@@ -130,6 +130,11 @@ final class Wire {
         return (int)$y && (int)$mo && (int)$d ? new \DateTimeImmutable(sprintf('%04d-%02d-%02d', $y, $mo, $d)) : null;
     }
 
+    /** The entity set id in a response, or null. */
+    public static function setId(array $body): ?string {
+        return isset($body['__ENTITYSET']) ? basename(explode('?', $body['__ENTITYSET'])[0]) : null;
+    }
+
     public static function encodeDate(\DateTimeInterface $d): string { return $d->format('j!n!Y'); }
 
     /** Throw if a response reports failure. An HTTP 200 can still carry __ERROR. */
@@ -157,23 +162,114 @@ final class Wire {
     }
 }
 
-/** Keeps the 4D session cookie between PHP requests, so each one does not take a licence. */
+/**
+ * Keeps 4D session cookies between PHP requests, so each request does not take a licence.
+ *
+ * Every server + login pair gets its own file, $path.<id>. The id is derived from the full credentials
+ * with a random key kept in $path.key, so a wrong password can never find someone else's session.
+ * A session is only written once 4D has accepted a request made with it.
+ */
 class FileSession {
     public function __construct(private readonly string $path) {}
+
+    /** The store for one login. $identity names the server and credentials. */
+    public function open(#[\SensitiveParameter] string $identity): SessionFile {
+        $key = SessionFile::exclusive($this->path . '.lock', function (): string {
+            if (!is_file($this->path . '.key')) SessionFile::write($this->path . '.key', random_bytes(32));
+            return file_get_contents($this->path . '.key');
+        });
+        $name = bin2hex(hash_pbkdf2('sha256', $identity, $key, 20000, 16, true));
+        return new SessionFile("$this->path.$name", "$this->path.lock$name[0]");
+    }
+}
+
+/** @internal made by FileSession::open() */
+class SessionFile {
+    public function __construct(private readonly string $path, private readonly string $lockPath) {}
     public function load(): array {
         return is_file($this->path) ? (json_decode((string)@file_get_contents($this->path), true) ?: []) : [];
     }
-    public function save(array $cookies): void {
-        $tmp = tempnam(dirname($this->path), '4d');     // created with mode 0600
-        file_put_contents($tmp, json_encode((object)$cookies));
-        rename($tmp, $this->path);
-    }
+    public function save(array $cookies): void { self::write($this->path, json_encode((object)$cookies)); }
+    public function clear(): void { if (is_file($this->path)) @unlink($this->path); }
     /** Held while logging in, so that one worker logs in and the others reuse its session. */
-    public function locked(callable $work): mixed {
-        $f = fopen($this->path . '.lock', 'c');
+    public function locked(callable $work): mixed { return self::exclusive($this->lockPath, $work); }
+
+    public static function exclusive(string $lockPath, callable $work): mixed {
+        $f = @fopen($lockPath, 'c') ?: throw new InterfaceError("cannot write session files at $lockPath");
         flock($f, LOCK_EX);
         try { return $work(); } finally { fclose($f); }
     }
+    public static function write(string $path, #[\SensitiveParameter] string $data): void {
+        $tmp = tempnam(dirname($path), '4d');       // created with mode 0600
+        file_put_contents($tmp, $data);
+        rename($tmp, $path);
+    }
+}
+
+/**
+ * A result held on the server, to be read, narrowed, sorted and combined many times.
+ *
+ *   $rich = $db->select('Employee', 'salary > :1', [20000]);
+ *   foreach ($rich->orderBy('lastName desc')->rows('lastName', limit: 20) as $row) { ... }
+ *
+ * Every operation returns a new Selection and leaves this one as it was. Each is released when PHP
+ * destroys the object, or earlier with release().
+ */
+final class Selection implements \Countable, \IteratorAggregate {
+    private ?string $set;
+    private readonly int $count;
+
+    /** @internal use Connection::select() */
+    public function __construct(private readonly Connection $db, public readonly string $dataclass,
+                                array $body, private readonly int $timeout) {
+        $this->count = $body['__COUNT'] ?? 0;
+        $this->set = Wire::setId($body) ?? throw new NotSupportedError('the server did not return an entity set');
+    }
+
+    /** The entity set's id on the server. */
+    public function id(): string { return $this->set ?? throw new InterfaceError('this selection has been released'); }
+    /** @internal */
+    public function path(): string { return rawurlencode($this->dataclass) . '/$entityset/' . $this->id(); }
+    /** Entities when the selection was made. Includes any deleted since; see clean(). */
+    public function count(): int { return $this->count; }
+
+    private function derive(array $query): self {
+        return new self($this->db, $this->dataclass, $this->db->request('GET', $this->path(),
+            [...$query, '$method=entityset', "\$timeout={$this->timeout}", '$skip=0', '$top=1']), $this->timeout);
+    }
+    private function with(string $operator, self $other): array {
+        if ($other->db !== $this->db || $other->dataclass !== $this->dataclass) {
+            throw new InterfaceError("both selections must come from this connection and from $this->dataclass");
+        }
+        return ["\$logicOperator=$operator", '$otherCollection=' . $other->id()];
+    }
+
+    public function filter(string $where, ?array $params = null): self { return $this->derive([Wire::bind($where, $params)]); }
+    public function orderBy(string $order): self { return $this->derive([Wire::order($order)]); }
+    /** Without the entities deleted since it was made. */
+    public function clean(): self { return $this->derive(['$clean=true']); }
+    public function intersection(self $other): self { return $this->derive($this->with('AND', $other)); }
+    public function union(self $other): self { return $this->derive($this->with('OR', $other)); }
+    public function difference(self $other): self { return $this->derive($this->with('EXCEPT', $other)); }
+
+    /** True if both hold at least one common entity. Nothing is created on the server. */
+    public function intersects(self $other): bool {
+        $out = $this->db->request('GET', $this->path(), $this->with('INTERSECT', $other));
+        return (bool)(is_array($out) ? ($out['result'] ?? false) : $out);
+    }
+
+    /** A cursor over the entities, in the selection's order. */
+    public function rows(string|array|null $columns = null, ?int $limit = null, int $offset = 0, int $page = 100): Statement {
+        $this->id();
+        return (new Statement($this->db, $this->dataclass, null, $columns, null, $limit, $page, $this->timeout, $this, $offset))->execute();
+    }
+    public function getIterator(): \Generator { return $this->rows()->getIterator(); }
+
+    public function release(): void {
+        [$held, $this->set] = [$this->set, null];
+        if ($held !== null) $this->db->releaseSet($this->dataclass, $held);
+    }
+    public function __destruct() { $this->release(); }
 }
 
 /**
@@ -182,13 +278,18 @@ class FileSession {
  */
 final class Statement implements \IteratorAggregate {
     private array $columns, $fixed, $buffer = [];
+    /** Keeps a Selection made in the same expression alive while its rows are read. */
+    private readonly ?Selection $source;
     private ?string $set = null;
     private int $next = 0, $end = 0, $count = -1;
 
     /** @internal use Connection::prepare() */
     public function __construct(private readonly Connection $db, private readonly string $dataclass,
                                 private readonly ?string $where, string|array|null $columns, ?string $order,
-                                private readonly ?int $limit, private readonly int $page, private readonly int $timeout) {
+                                private readonly ?int $limit, private readonly int $page, private readonly int $timeout,
+                                ?Selection $source = null, private readonly int $offset = 0) {
+        $this->source = $source;
+        if ($offset < 0) throw new InterfaceError('offset must not be negative');
         if ($page < 1 || ($limit !== null && $limit < 1)) throw new InterfaceError('page and limit must be at least 1');
         Wire::name($dataclass);
         $this->columns = Wire::columns($columns);
@@ -199,12 +300,13 @@ final class Statement implements \IteratorAggregate {
         $this->closeCursor();
         if (!$this->where && $params) throw new InterfaceError('values were bound but there is no filter');
         $size = $this->size(0, $this->limit);
-        $body = $this->db->request('GET', rawurlencode($this->dataclass), [
+        $body = $this->db->request('GET', $this->source ? $this->source->path() : rawurlencode($this->dataclass), [
             ...($this->where ? [Wire::bind($this->where, $params)] : []), ...$this->fixed, ...Wire::attributes($this->columns),
-            '$method=entityset', "\$timeout={$this->timeout}", '$skip=0', "\$top=$size"]);
-        if (isset($body['__ENTITYSET'])) $this->set = basename(explode('?', $body['__ENTITYSET'])[0]);
+            ...($this->source ? [] : ['$method=entityset', "\$timeout={$this->timeout}"]), "\$skip={$this->offset}", "\$top=$size"]);
+        $this->set = $this->source ? $this->source->id() : Wire::setId($body);
         $this->count = $body['__COUNT'] ?? 0;
-        $this->end = $this->limit === null ? $this->count : min($this->count, $this->limit);
+        $this->next = $this->offset;
+        $this->end = $this->limit === null ? $this->count : min($this->count, $this->offset + $this->limit);
         $this->take($body, $size);
         return $this;
     }
@@ -246,7 +348,7 @@ final class Statement implements \IteratorAggregate {
 
     private function release(): void {
         [$held, $this->set] = [$this->set, null];
-        if ($held !== null) $this->db->releaseSet($this->dataclass, $held);
+        if ($held !== null && !$this->source) $this->db->releaseSet($this->dataclass, $held);
     }
 
     public function closeCursor(): void { $this->release(); $this->buffer = []; $this->next = $this->end = 0; }
@@ -257,7 +359,9 @@ final class Connection {
     private \CurlHandle $curl;
     private string $base;
     private array $cookies = [], $locks = [];
-    private ?array $catalog = null;
+    private array $options;
+    private ?SessionFile $store;
+    private ?array $catalog = null, $saved = null;
     private bool $bracket = false, $hasRelease = true;
     /** What the login function returned. 4D has no standard "wrong password" signal, so check it yourself. */
     public mixed $loginResult = null;
@@ -265,9 +369,11 @@ final class Connection {
     /**
      * @param string $login 'authentify' calls that datastore function with $credentials as its argument;
      *                      'directory' uses the deprecated $directory/login (username, password).
+     * Without $session the login happens at once. With one, it happens at the first request that needs
+     * it, and only if no usable session is stored; $loginResult stays null if there was one.
      */
     public function __construct(string $url, #[\SensitiveParameter] private readonly ?array $credentials = null,
-                                private readonly ?FileSession $session = null, private readonly string $login = 'authentify',
+                                ?FileSession $session = null, private readonly string $login = 'authentify',
                                 int $timeout = 30, ?string $caFile = null) {
         $u = parse_url($url);
         if (!in_array($u['scheme'] ?? '', ['http', 'https'], true) || empty($u['host']) || isset($u['user'])) {
@@ -275,36 +381,56 @@ final class Connection {
         }
         $this->base = rtrim($url, '/') . '/rest/';
         $this->curl = curl_init();
-        curl_setopt_array($this->curl, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => $timeout,
+        $this->options = [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => $timeout,
             CURLOPT_FOLLOWLOCATION => false, CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS]
-            + ($caFile ? [CURLOPT_CAINFO => $caFile] : []));
-        $this->cookies = $session?->load() ?? [];
-        if ($credentials !== null && !$this->cookies) $this->renew(null);
+            + ($caFile ? [CURLOPT_CAINFO => $caFile] : []);
+        $this->store = $session?->open(json_encode([$this->base, $login, self::sorted($credentials)], JSON_THROW_ON_ERROR));
+        $this->saved = $this->store?->load();
+        $this->cookies = $this->saved ?? [];
+        if ($credentials !== null && !$this->store) $this->login();
+    }
+
+    private static function sorted(mixed $v): mixed {
+        if (!is_array($v)) return $v;
+        if (!array_is_list($v)) ksort($v);
+        return array_map(self::sorted(...), $v);
     }
 
     // -- transport
 
-    private function send(string $method, string $path, array $query, mixed $body, array $headers, bool $raw): array {
+    private function send(string $method, string $path, array $query, mixed $body, array $headers, bool $raw, mixed $sink): array {
         $headers[] = 'Accept: ' . ($raw ? '*/*' : 'application/json');
         $headers[] = 'Expect:';
         if ($this->cookies) $headers[] = 'Cookie: ' . implode('; ', array_map(fn($k, $v) => "$k=$v", array_keys($this->cookies), $this->cookies));
-        if ($body !== null && !is_string($body)) {
+        if ($body !== null && !is_string($body) && !is_resource($body)) {
             $body = json_encode(Wire::param($body), JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR);
             $headers[] = 'Content-Type: application/json';
         }
-        $before = $this->cookies;
-        curl_setopt_array($this->curl, [
+        curl_reset($this->curl);        // keeps the open socket, forgets the last request's options
+        curl_setopt_array($this->curl, $this->options + [
             CURLOPT_URL => $this->base . $path . ($query ? '?' . implode('&', $query) : ''),
             CURLOPT_HTTPHEADER => $headers,
             CURLOPT_HEADERFUNCTION => function ($_, string $line): int {
                 if (preg_match('/^Set-Cookie:\s*([^=;]+)=([^;\r\n]*)/i', $line, $m)) $this->cookies[$m[1]] = $m[2];
                 return strlen($line);
-            }] + ($method === 'POST' ? [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $body ?? ''] : [CURLOPT_HTTPGET => true]));
-        $data = curl_exec($this->curl);
-        if ($data === false) throw new NetworkError("$method /rest/$path: " . curl_error($this->curl));
-        // With credentials, only login() saves: a 401 hands out a guest cookie that must not
-        // replace a session another worker has just opened.
-        if ($this->session && $this->credentials === null && $this->cookies !== $before) $this->session->save($this->cookies);
+            }] + match (true) {
+                $method !== 'POST' => [CURLOPT_HTTPGET => true],
+                is_resource($body) => [CURLOPT_UPLOAD => true, CURLOPT_CUSTOMREQUEST => 'POST', CURLOPT_INFILE => $body,
+                                       CURLOPT_INFILESIZE => fstat($body)['size'] - ftell($body)],
+                default => [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $body ?? ''],
+            });
+        $data = '';
+        if ($sink !== null) {
+            curl_setopt($this->curl, CURLOPT_WRITEFUNCTION, function ($c, string $chunk) use ($sink, &$data): int {
+                // An error page must not end up in the caller's file.
+                if (curl_getinfo($c, CURLINFO_RESPONSE_CODE) === 200) return (int)fwrite($sink, $chunk);
+                $data .= $chunk;
+                return strlen($chunk);
+            });
+        }
+        $out = curl_exec($this->curl);
+        if ($out === false) throw new NetworkError("$method /rest/$path: " . curl_error($this->curl));
+        if ($sink === null) $data = $out;
         $status = curl_getinfo($this->curl, CURLINFO_RESPONSE_CODE);
         if ($raw && $status === 200) return [$status, $data];
         $json = json_decode($data, true, 512, JSON_BIGINT_AS_STRING);
@@ -312,35 +438,46 @@ final class Connection {
     }
 
     /** @internal but public as an escape hatch for REST features this class does not wrap */
-    public function request(string $method, string $path, array $query = [], mixed $body = null,
-                            array $headers = [], bool $raw = false, bool $retry = true): mixed {
-        $again = fn(): array => $this->send($method, $path, $query, $body, $headers, $raw);
-        [$status, $out] = $again();
+    public function request(string $method, string $path, array $query = [], mixed $body = null, array $headers = [],
+                            bool $raw = false, bool $retry = true, mixed $sink = null): mixed {
+        $start = is_resource($body) ? ftell($body) : null;
+        $go = function () use ($method, $path, $query, $body, $headers, $raw, $retry, $sink, $start): array {
+            if ($start !== null) fseek($body, $start);
+            $r = $this->send($method, $path, $query, $body, $headers, $raw, $sink);
+            // Save a session only after a request that a guest could not have made. A 401 hands out
+            // a guest cookie, and $catalog answers guests too; neither proves the login worked.
+            if ($this->store && $retry && $r[0] === 200 && $this->cookies !== $this->saved && !str_starts_with($path, '$catalog/$')) {
+                $this->store->save($this->cookies);
+                $this->saved = $this->cookies;
+            }
+            return $r;
+        };
+        [$status, $out] = $go();
         if ($status === 401 && $retry && $this->credentials !== null) {
             if ($this->locks) {
                 $this->locks = [];
                 throw new AuthError('the 4D session ended and its record locks are gone', 401, payload: $out);
             }
-            [$status, $out] = $this->renew($again);
+            [$status, $out] = $this->renew($go);
         }
         Wire::check($status, $out);
         return $out;
     }
 
     /** Get a logged-in session, preferring one another worker has just opened. */
-    private function renew(?callable $again): ?array {
-        $work = function () use ($again): ?array {
-            $shared = $this->session?->load() ?? [];
+    private function renew(callable $again): array {
+        $work = function () use ($again): array {
+            $shared = $this->store?->load() ?? [];
             if ($shared && $shared !== $this->cookies) {
-                $this->cookies = $shared;
-                if (!$again) return null;
+                $this->cookies = $this->saved = $shared;
                 $r = $again();
                 if ($r[0] !== 401) return $r;
             }
             $this->login();
-            return null;
+            $this->saved = null;
+            return $again();
         };
-        return ($this->session ? $this->session->locked($work) : $work()) ?? ($again ? $again() : null);
+        return $this->store ? $this->store->locked($work) : $work();
     }
 
     public function login(): mixed {
@@ -348,7 +485,6 @@ final class Connection {
             ? $this->request('POST', '$directory/login', headers: ['username-4D: ' . $this->credentials['username'],
                 'password-4D: ' . $this->credentials['password']], retry: false)
             : $this->invoke('$catalog/' . Wire::name($this->login), [$this->credentials], false);
-        $this->session?->save($this->cookies);
         return $this->loginResult;
     }
 
@@ -356,7 +492,8 @@ final class Connection {
     public function logout(): void {
         $this->request('POST', '$infos', retry: false);
         $this->cookies = [];
-        $this->session?->save([]);
+        $this->saved = null;
+        $this->store?->clear();
     }
 
     /** @internal */
@@ -393,12 +530,15 @@ final class Connection {
         return Wire::entityPath((string)$dataclass, $key, $this->bracket ? 'bracket' : 'paren');
     }
 
+    /** The dataclass that a relation leads to. */
+    private static function target(array $a): string { return preg_replace('/Selection$/', '', (string)($a['type'] ?? '')); }
+
     private function definition(?string $dataclass, string $path): array {
         $a = [];
         foreach (explode('.', $path) as $part) {
             $a = $this->catalog()[$dataclass]['attributes'][$part] ?? null;
             if ($a === null) return [];
-            $dataclass = $a['type'] ?? null;
+            $dataclass = self::target($a);
         }
         return $a;
     }
@@ -437,8 +577,7 @@ final class Connection {
                 return array_key_exists('__KEY', $d) ? new Ref($type, $d['__KEY']) : new Deferred($d['uri'] ?? '');
             }
             if (isset($value['__ENTITIES'])) {
-                $target = preg_replace('/Selection$/', '', (string)$type);
-                return array_map(fn($e) => $this->row($target, $e), array_values(array_filter($value['__ENTITIES'])));
+                return array_map(fn($e) => $this->row(self::target($a), $e), array_values(array_filter($value['__ENTITIES'])));
             }
             if (($a['kind'] ?? '') === 'relatedEntity') return $this->row($type, $value);
         }
@@ -470,6 +609,20 @@ final class Connection {
         return $this->prepare($dataclass, $where, $columns, $order, $limit, $page)->execute($params);
     }
 
+    /** Keep a result on the server as a Selection, to use more than once. */
+    public function select(string $dataclass, ?string $where = null, ?array $params = null, ?string $order = null, int $timeout = 600): Selection {
+        if ($params && !$where) throw new InterfaceError('values were bound but there is no filter');
+        return new Selection($this, $dataclass, $this->request('GET', Wire::name($dataclass), [
+            ...($where ? [Wire::bind($where, $params)] : []), ...($order ? [Wire::order($order)] : []),
+            '$method=entityset', "\$timeout=$timeout", '$skip=0', '$top=1']), $timeout);
+    }
+
+    /** Run a filter and return ['plan' => as given, 'path' => as executed, with times and counts]. */
+    public function explain(string $dataclass, string $where, ?array $params = null): array {
+        $out = $this->request('GET', Wire::name($dataclass), [Wire::bind($where, $params), '$queryplan=true', '$querypath=true', '$top=1']);
+        return ['plan' => $out['__queryPlan'] ?? null, 'path' => $out['__queryPath'] ?? null];
+    }
+
     public function get(string $dataclass, mixed $key, string|array|null $columns = null): Row {
         $columns = Wire::columns($columns);
         return $this->row($dataclass, $this->request('GET', $this->entity($dataclass, $key), Wire::attributes($columns)), $columns);
@@ -487,11 +640,15 @@ final class Connection {
             ['$distinct=true', ...($where ? [Wire::bind($where, $params)] : []), ...($limit !== null ? ["\$top=$limit"] : [])]);
     }
 
-    /** Bytes of an image or BLOB. */
-    public function fetchDeferred(Deferred $d): string {
+    /**
+     * Bytes of an image or BLOB. With $to, an open file, write there piece by piece and return null.
+     * @param resource|null $to
+     */
+    public function fetchDeferred(Deferred $d, mixed $to = null): ?string {
         $u = parse_url($d->uri);
         $path = explode('/rest/', $u['path'] ?? '', 2)[1] ?? throw new InterfaceError("unexpected uri '{$d->uri}'");
-        return $this->request('GET', $path, isset($u['query']) ? [$u['query']] : [], raw: true);
+        $data = $this->request('GET', $path, isset($u['query']) ? [$u['query']] : [], raw: true, sink: $to);
+        return $to === null ? $data : null;
     }
 
     // -- writing
@@ -543,8 +700,12 @@ final class Connection {
         $this->request('POST', Wire::name($dataclass), [Wire::bind($where, $params), '$method=delete']);
     }
 
-    /** Send bytes; the returned value can be saved into an image or BLOB attribute. */
-    public function upload(string $bytes, bool $image = false): array {
+    /**
+     * Send bytes, or an open file piece by piece from its current position.
+     * The returned value can be saved into an image or BLOB attribute.
+     * @param string|resource $bytes
+     */
+    public function upload(mixed $bytes, bool $image = false): array {
         return ['ID' => $this->request('POST', '$upload', [$image ? '$rawPict=true' : '$binary=true'], $bytes,
             ['Content-Type: application/octet-stream'])['ID']];
     }
@@ -571,16 +732,21 @@ final class Connection {
         [$owner, $name] = str_contains($function, '.') ? explode('.', $function, 2) : [null, $function];
         return $this->invoke(($owner === null ? '$catalog' : Wire::name($owner)) . '/' . Wire::name($name), $args);
     }
-    public function callOn(Row $row, string $function, mixed ...$args): mixed {
-        return $this->invoke($this->entity($row->dataclass, $row->key) . '/' . Wire::name($function), $args);
+    public function callOn(Row|Selection $on, string $function, mixed ...$args): mixed {
+        return $this->invoke($on instanceof Selection
+            ? Wire::name($on->dataclass) . '/' . Wire::name($function) . '/$entityset/' . $on->id()
+            : $this->entity($on->dataclass, $on->key) . '/' . Wire::name($function), $args);
     }
     public function callSingleton(string $class, string $function, mixed ...$args): mixed {
         return $this->invoke('$singleton/' . Wire::name($class) . '/' . Wire::name($function), $args);
     }
 
     private function invoke(string $path, array $args, bool $retry = true): mixed {
-        $args = array_map(fn($a) => $a instanceof Row ? ['__DATACLASS' => $a->dataclass, '__ENTITY' => true, '__KEY' => $a->key] : $a,
-            array_values($args));
+        $args = array_map(fn($a) => match (true) {
+            $a instanceof Row => ['__DATACLASS' => $a->dataclass, '__ENTITY' => true, '__KEY' => $a->key],
+            $a instanceof Selection => ['__DATASET' => $a->id(), '__ENTITIES' => true],
+            default => $a,
+        }, array_values($args));
         $out = $this->request('POST', $path, body: $args, retry: $retry);
         if (is_array($out)) {
             if (array_keys($out) === ['result']) return $out['result'];

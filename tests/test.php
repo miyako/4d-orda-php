@@ -40,6 +40,7 @@ foreach ([[], ['--legacy']] as $flags) {
     foreach (["O'Reilly", 'Quote"d', 'Élan', 'Back\\'] as $n) same($n, $db->query('Employee', 'lastName = :1', [$n])->fetch()['lastName'], $tag . $n);
     same([25, 0], [$db->query('Employee', 'email = :1', ['@'])->rowCount(), $db->query('Employee', 'email === :1', ['@'])->rowCount()], $tag . 'wildcard');
 
+    same('2020-02-02', $db->get('Company', 1, 'staff.hired')['staff.hired'][0]->format('Y-m-d'), $tag . 'dates across a 1->N relation');
     $row = $db->insert('Employee', ['lastName' => 'New', 'hired' => new DateTimeImmutable('2026-12-26'), 'employer' => new Ref('Company', '1')]);
     same(['2026-12-26', '1'], [$row['hired']->format('Y-m-d'), $row['employer']->key], $tag . 'insert');
     $newer = $db->update($row, ['lastName' => 'Newer']);
@@ -59,17 +60,59 @@ foreach ([[], ['--legacy']] as $flags) {
     same('InterfaceError', raised(fn() => $db->deleteWhere('Employee', '')), $tag . 'empty deleteWhere');
     same('NotSupportedError', raised(fn() => $db->beginTransaction()), $tag . 'transaction');
 
-    $file = sys_get_temp_dir() . '/orda-test-' . getmypid() . '.json';
-    foreach (range(1, 5) as $_) same(1, (new Connection($m[0], $login, new FileSession($file)))->get('Employee', 1)['ID'], $tag . 'shared session');
+    // selections
+    $ids = fn($sel) => array_map(fn($r) => $r['ID'], $sel->rows('ID', page: 4)->fetchAll());
+    $rich = $db->select('Employee', 'salary > :1 AND salary <= 20000', [15000], order: 'ID');
+    $acme = $db->select('Employee', 'employer.name === :1', ['Acme']);
+    same([5, range(16, 20), range(16, 20)], [count($rich), $ids($rich), $ids($rich)], $tag . 'selection read twice');
+    same([[16, 18, 20], [17, 19]], [$ids($rich->intersection($acme)), $ids($rich->difference($acme))], $tag . 'set operations');
+    same(count($acme) + 2, count($rich->union($acme)), $tag . 'union');
+    same([true, false], [$rich->intersects($acme), $rich->intersects($db->select('Employee', 'salary < 3000'))], $tag . 'intersects');
+    same([19, 18], array_map(fn($r) => $r['ID'], $rich->orderBy('ID desc')->rows('ID', limit: 2, offset: 1, page: 1)->fetchAll()), $tag . 'temporary selection outlives its expression');
+    same([16, 17], $ids($rich->filter('ID <= :max', ['max' => 17])), $tag . 'filter a selection');
+    same([5, [['__DATASET' => $rich->id(), '__ENTITIES' => true]]], [$db->callOn($rich, 'headcount'), $db->call('echo', $rich)], $tag . 'selection and functions');
+    $db->delete($db->get('Employee', 20));
+    same([5, 4, 4], [count($rich), count($ids($rich)), count($rich->clean())], $tag . 'deleted entities');
+    $rich->release();
+    same('InterfaceError', raised(fn() => $rich->rows()), $tag . 'released');
+    same('InterfaceError', raised(fn() => $acme->union($db->select('Company'))), $tag . 'mixed dataclasses');
+
+    // plans, integers, streaming
+    same(2, $db->explain('Employee', 'salary <= :1', [2000])['path']['steps'][0]['recordsfounds'], $tag . 'explain');
+    same(PHP_INT_MAX, $db->update($db->get('Employee', 1), ['badge' => PHP_INT_MAX])['badge'], $tag . '64-bit integer');
+    same(1, $db->query('Employee', 'badge = :1', [9007199254740995])->rowCount(), $tag . '64-bit parameter');
+    $data = random_bytes(300000);
+    [$in, $to] = [tmpfile(), tmpfile()];
+    fwrite($in, 'skip' . $data);
+    fseek($in, 4);
+    $r = $db->update($db->get('Employee', 1), ['photo' => $db->upload($in, true)]);
+    same(null, $db->fetchDeferred($r['photo'], $to), $tag . 'streamed download');
+    same('ServerError', raised(fn() => $db->fetchDeferred(new Deferred('/rest/Employee(999)/photo'), $to)), $tag . 'stream error');
+    same($data, stream_get_contents($to, offset: 0), $tag . 'only the file was written');
+
+    // sessions
+    $file = sys_get_temp_dir() . '/orda-test-' . getmypid();
+    $saved = fn() => count(preg_grep('/\.[0-9a-f]{32}$/', glob("$file.*")));
+    $open = fn(array $as) => new Connection($m[0], $as, new FileSession($file));
+    $guest = $open($login);
+    $guest->catalog();
+    same(0, $saved(), $tag . 'a guest read is not a login');
+    foreach (range(1, 5) as $_) same(1, $open($login)->get('Employee', 1)['ID'], $tag . 'shared session');
+    same(1, $saved(), $tag . 'one saved session');
+    same('AuthError', raised(fn() => $open(['name' => 'Henry', 'password' => 'wrong'])->get('Employee', 1)), $tag . 'saved session needs the right password');
+    same(1, $saved(), $tag . 'a failed login leaves nothing behind');
+    same('NoLicenseError', raised(fn() => $open(['name' => 'Alice', 'password' => '123'])->get('Employee', 1)), $tag . 'another user gets another session');
+    same(1, $open(['password' => '123', 'name' => 'Henry'])->get('Employee', 1)['ID'], $tag . 'credential order does not matter');
     same('NoLicenseError', raised(fn() => new Connection($m[0], $login)), $tag . 'only two seats were taken');
     $row = $db->get('Employee', 1);
     $db->lock($row);
-    $other = new Connection($m[0], $login, new FileSession($file));
+    $other = $open($login);
     same('LockedError', raised(fn() => $other->update($other->get('Employee', 1), ['salary' => 5])), $tag . 'lock');
     $other->logout();
-    same([], (new FileSession($file))->load(), $tag . 'logout');
+    same(0, $saved(), $tag . 'logout');
     same('AuthError', raised(fn() => (new Connection($m[0], ['name' => 'x', 'password' => 'no']))->get('Employee', 1)), $tag . 'bad password');
-    array_map('unlink', glob($file . '*'));
+    array_map('unlink', glob("$file.*"));
+    unset($rich, $acme, $guest);
     unset($db, $other, $st);
     proc_terminate($proc);
 }

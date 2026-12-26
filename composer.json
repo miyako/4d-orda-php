@@ -1,0 +1,8 @@
+{
+    "name": "yourname/orda-php",
+    "description": "Query and update a 4D datastore from PHP, over REST. Unofficial.",
+    "type": "library",
+    "require": {"php": ">=8.1", "ext-curl": "*", "ext-json": "*"},
+    "autoload": {"classmap": ["src/"]},
+    "scripts": {"test": "php tests/test.php"}
+}

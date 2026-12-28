@@ -1,0 +1,165 @@
+#!/usr/bin/env php
+<?php
+declare(strict_types=1);
+use Orda\{Connection, Error, ServerError};
+
+const USAGE = <<<'TXT'
+    Check this client's assumptions against a real 4D server. Reads only; changes no records.
+
+        php bin/orda-probe http://127.0.0.1:8111 [--class=Employee] [--credentials=creds.json] [--login=authentify]
+
+    creds.json holds the object your authentify() expects, e.g. {"name": "Henry", "password": "123"}.
+    It opens one session, which may hold a 4D licence until it times out. The report contains no field values.
+
+    TXT;
+
+foreach ([$_composer_autoload_path ?? '', __DIR__ . '/../vendor/autoload.php', __DIR__ . '/../src/Orda.php'] as $f) {
+    if ($f !== '' && is_file($f)) { require_once $f; break; }
+}
+
+function stop(string $why): never { fwrite(STDERR, $why . "\n"); exit(2); }
+
+$opt = ['login' => 'authentify'];
+$url = null;
+foreach (array_slice($argv, 1) as $a) {
+    if (preg_match('/^--(class|credentials|login)=(.+)$/', $a, $m)) $opt[$m[1]] = $m[2];
+    elseif ($url === null && $a[0] !== '-') $url = $a;
+    else stop(USAGE);
+}
+if ($url === null) stop(USAGE);
+$creds = null;
+if (isset($opt['credentials'])) {
+    $creds = json_decode((string)@file_get_contents($opt['credentials']), true);
+    if (!is_array($creds)) stop("cannot read a JSON object from {$opt['credentials']}");
+}
+
+$bad = 0;
+/** $test returns [true, false or null for skipped, note]. */
+function check(string $name, callable $test): void {
+    global $bad;
+    try {
+        [$ok, $note] = $test();
+    } catch (Throwable $e) {
+        [$ok, $note] = [false, $e::class . ': ' . $e->getMessage() . ($e instanceof ServerError ? " (HTTP $e->httpStatus)" : '')];
+    }
+    if ($ok === false) $bad++;
+    printf("%-5s %-46s %s\n", match ($ok) { true => 'ok', false => 'FAIL', null => 'skip' }, $name, $note);
+}
+
+try {
+    $db = new Connection($url, $creds, login: $opt['login']);
+    $catalog = $db->catalog();
+    $bracket = $db->request('GET', '$catalog/$all')['properties']['supportJSONEntityKey'] ?? false;
+} catch (Error $e) {
+    stop('cannot connect: ' . $e->getMessage());
+}
+printf("ok    catalog: %d dataclasses; JSON entity keys: %s\n", count($catalog), $bracket ? 'yes' : 'no');
+
+$cls = $opt['class'] ?? null;
+if ($cls === null) {
+    foreach (array_keys($catalog) as $c) {
+        try {
+            if ($db->query($c, limit: 1)->rowCount() >= 3) { $cls = $c; break; }
+        } catch (Error $e) {
+            echo "note  $c: {$e->getMessage()}\n";
+        }
+    }
+}
+if (!isset($catalog[$cls ?? '']['key'][0])) stop('no readable dataclass with 3 or more entities; name one with --class');
+
+$first = function (string ...$types) use ($catalog, $cls): ?string {
+    foreach ($catalog[$cls]['attributes'] as $n => $d) {
+        if (($d['kind'] ?? '') === 'storage' && in_array($d['type'] ?? '', $types, true)) return (string)$n;
+    }
+    return null;
+};
+[$text, $number, $date, $key] = [$first('string'), $first('long', 'number', 'word', 'long64'), $first('date'), $catalog[$cls]['key'][0]];
+printf("      using %s: key=%s text=%s number=%s date=%s\n", $cls, $key, $text ?? '-', $number ?? '-', $date ?? '-');
+try {
+    $sample = $db->query($cls, order: $key, limit: 3)->fetchAll();
+} catch (Error $e) {
+    stop("cannot read $cls: {$e->getMessage()}");
+}
+if (!$sample) stop("$cls has no entities");
+$keys = fn(iterable $rows): array => array_map(fn($r) => $r->key, is_array($rows) ? $rows : iterator_to_array($rows, false));
+$count = fn(string $where, array $params = []): int => $db->query($cls, $where, $params, limit: 1)->rowCount();
+
+$byValue = fn(?string $name) => function () use ($db, $cls, $count, $name): array {
+    if ($name === null) return [null, 'no such attribute'];
+    foreach ($db->query($cls, "$name != null", columns: [$name], limit: 50) as $r) {
+        if ($r[$name]) {
+            $n = $count("$name = :v", ['v' => $r[$name]]);
+            return [$n > 0, "$n matches"];
+        }
+    }
+    return [null, 'no value to test with'];
+};
+
+check('read by primary key', fn() => [$db->get($cls, $sample[0]->key)->key === $sample[0]->key, '']);
+check('$attributes limits columns', function () use ($db, $cls, $sample, $key) {
+    $raw = $db->request('GET', rawurlencode($cls), ["\$attributes=" . rawurlencode($key), '$top=1'])['__ENTITIES'][0];
+    $got = array_values(array_filter(array_keys($raw), fn($n) => !str_starts_with($n, '__') && $n !== 'uri'));
+    return [$got === [$key], ''];
+});
+check('paging through an entity set', fn() =>
+    [$keys($db->query($cls, order: $key, limit: 3, page: 2)) === $keys($sample), '']);
+check('releasing an entity set', function () use ($db, $cls) {
+    $path = rawurlencode($cls) . '/$entityset/';
+    $set = $db->select($cls);
+    $id = $set->id();
+    try {
+        $db->request('POST', $path . '$release', body: [$id]);
+        $how = '$release supported';
+    } catch (ServerError) {
+        $how = 'no $release, older $method=release used';
+    }
+    $set->release();
+    try {
+        $db->request('GET', $path . $id, ['$top=1']);
+        return [false, "$how; the set can still be read after release"];
+    } catch (ServerError $e) {
+        return [true, "$how; released set gives HTTP $e->httpStatus"];
+    }
+});
+check('bound text value', $byValue($text));
+check('bound number value', $byValue($number));
+check('bound date value (time zones!)', $byValue($date));
+check('quotes and backslashes', function () use ($count, $text) {
+    if ($text === null) return [null, 'no text attribute'];
+    return [$count("$text = :1", ["zz'\"\\zz"]) === 0 && $count("$text = 'zz no such value'") === 0, 'bound and literal quotes accepted'];
+});
+check('@ is a wildcard for =, not for ===', function () use ($count, $text) {
+    if ($text === null) return [null, 'no text attribute'];
+    [$loose, $exact] = [$count("$text = :1", ['@']), $count("$text === :1", ['@'])];
+    return [$loose > 0 && $exact < $loose, "'=' matched $loose, '===' matched $exact"];
+});
+check('selections: sort, filter, combine', function () use ($db, $cls, $key, $keys, $sample) {
+    $top = max(array_map(fn($r) => $r[$key], $sample));
+    $few = $db->select($cls, "$key <= :1", [$top], order: $key);
+    $less = $few->filter("$key < :1", [$top]);
+    [$last, $same] = [$few->difference($less), $less->intersection($few)];
+    $both = $less->union($last);
+    $sizes = array_map(count(...), [$few, $less, $last, $same, $both]);
+    $hits = [$few->intersects($less), $last->intersects($less)];
+    $n = count($few);
+    $sorted = $keys($few->rows($key, limit: 1000)) === array_reverse($keys($few->orderBy("$key desc")->rows($key, limit: 1000)));
+    return [($sorted || $n > 1000) && $sizes === [$n, $n - 1, 1, $n - 1, $n] && $hits === [$n > 1, false],
+        'sizes ' . implode(', ', $sizes) . '; intersects ' . json_encode($hits)];
+});
+check('query plan and path together', function () use ($db, $cls, $key, $sample) {
+    $out = $db->explain($cls, "$key = :1", [$sample[0][$key]]);
+    return [$out['plan'] && $out['path'], 'plan: ' . ($out['plan'] ? 'yes' : 'no') . ', path: ' . ($out['path'] ? 'yes' : 'no')];
+});
+check('bad filter is reported as an error', function () use ($count) {
+    try {
+        $count('no_such_attribute = 1');
+        return [false, 'no error reported'];
+    } catch (ServerError $e) {
+        return [true, "HTTP $e->httpStatus, errCode " . ($e->errCode ?? 'none')];
+    }
+});
+check('$compute', fn() => $number === null ? [null, 'no number attribute'] : [$db->compute($cls, $number, 'count') > 0, '']);
+check('$distinct', fn() => $text === null ? [null, 'no text attribute'] : [array_is_list($db->distinct($cls, $text, limit: 2)), '']);
+
+echo "\n", $bad ? "$bad assumption(s) to correct" : 'all assumptions hold', "\n";
+exit($bad ? 1 : 0);

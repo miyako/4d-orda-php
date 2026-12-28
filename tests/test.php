@@ -43,7 +43,7 @@ same('InterfaceError', raised(fn() => Wire::bind('a = :1', ["\xff"])), 'text tha
 
 // a server that drops a kept-alive connection without answering: a write must be sent once, and reported
 $log = tempnam(sys_get_temp_dir(), 'orda');
-$proc = proc_open(['python3', __DIR__ . '/drop.py'], [1 => ['pipe', 'w'], 2 => ['file', $log, 'w']], $pipes);
+$proc = proc_open(['python3', __DIR__ . '/spec/drop.py'], [1 => ['pipe', 'w'], 2 => ['file', $log, 'w']], $pipes);
 $db = new Connection('http://127.0.0.1:' . trim(fgets($pipes[1])));
 $db->request('GET', 'warm-up');
 same('NetworkError', raised(fn() => $db->request('POST', 'write', body: [1])), 'a lost write is reported');

@@ -77,4 +77,3 @@ It changes no records and prints no field values. It opens one session.
     php tests/test.php        # also needs python3, for the mock server
 
 `tests/spec/` is a copy of `conformance/` from `orda-spec`, where the protocol rules and limits are described.
-`tests/drop.py` is this repo's own: a server that hangs up in the middle of a write.

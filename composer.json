@@ -1,4 +1,4 @@
- {
+{
     "name": "miyako/orda-php",
     "description": "Query and update a 4D datastore from PHP, over REST. Unofficial.",
     "type": "library",

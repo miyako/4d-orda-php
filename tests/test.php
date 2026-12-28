@@ -1,0 +1,77 @@
+<?php
+// php tests/test.php   (starts tests/spec/mock4d.py itself; needs python3)
+declare(strict_types=1);
+use Orda\{Connection, FileSession, Wire, Ref, Deferred};
+require __DIR__ . '/../src/Orda.php';
+error_reporting(E_ALL);
+set_error_handler(fn($n, $m, $f, $l) => error_reporting() & $n ? throw new ErrorException($m, 0, $n, $f, $l) : false);
+
+$checks = $failed = 0;
+function same(mixed $expected, mixed $actual, string $what): void {
+    global $checks, $failed;
+    $checks++;
+    if ($expected !== $actual) { $failed++; echo "FAIL $what\n  expected ", var_export($expected, true), "\n  actual   ", var_export($actual, true), "\n"; }
+}
+function raised(callable $f): ?string {
+    try { $f(); return null; } catch (Orda\Error $e) { return (new ReflectionClass($e))->getShortName(); }
+}
+
+$v = json_decode(file_get_contents(__DIR__ . '/spec/vectors.json'), true);
+foreach ($v['bind'] as $c) same($c['query'], Wire::bind($c['filter'], $c['params']), $c['name']);
+foreach ($v['bind_errors'] as $c) same('InterfaceError', raised(fn() => Wire::bind($c['filter'], $c['params'])), $c['name']);
+foreach ($v['entity_path'] as $c) same($c['path'], Wire::entityPath($c['dataclass'], $c['key'], $c['style']), $c['name']);
+foreach ($v['decode_date'] as $c) same($c['out'], Wire::decodeDate($c['in'])?->format('Y-m-d'), 'decode ' . $c['in']);
+foreach ($v['encode_date'] as $c) same($c['out'], Wire::encodeDate(new DateTimeImmutable($c['in'])), 'encode ' . $c['in']);
+foreach ($v['errors'] as $c) same($c['raises'], raised(fn() => Wire::check($c['status'], $c['body'])), $c['name']);
+
+foreach ([[], ['--legacy']] as $flags) {
+    $proc = proc_open(['python3', __DIR__ . '/spec/mock4d.py', '0', ...$flags], [1 => ['pipe', 'w']], $pipes);
+    preg_match('~http://\S+~', fgets($pipes[1]), $m);
+    $tag = implode($flags) . ' ';
+    $login = ['name' => 'Henry', 'password' => '123'];
+    $db = new Connection($m[0], $login);
+
+    $st = $db->prepare('Employee', 'salary > :min', columns: 'ID, lastName, employer.name, hired', order: 'salary desc', page: 10);
+    $rows = $st->execute(['min' => 2000])->fetchAll();
+    same([23, 23], [$st->rowCount(), count($rows)], $tag . 'paging');
+    same(range(25, 3), array_map(fn($r) => $r['ID'], $rows), $tag . 'order kept across pages');
+    same(['Smith', 'Globex', '2020-02-25'], [$rows[0]['lastName'], $rows[0]['employer.name'], $rows[0]['hired']->format('Y-m-d')], $tag . 'columns');
+    same(10, count($db->query('Employee', order: 'ID', limit: 10, page: 4)->fetchAll()), $tag . 'limit');
+    foreach (["O'Reilly", 'Quote"d', 'Élan', 'Back\\'] as $n) same($n, $db->query('Employee', 'lastName = :1', [$n])->fetch()['lastName'], $tag . $n);
+    same([25, 0], [$db->query('Employee', 'email = :1', ['@'])->rowCount(), $db->query('Employee', 'email === :1', ['@'])->rowCount()], $tag . 'wildcard');
+
+    $row = $db->insert('Employee', ['lastName' => 'New', 'hired' => new DateTimeImmutable('2026-12-26'), 'employer' => new Ref('Company', '1')]);
+    same(['2026-12-26', '1'], [$row['hired']->format('Y-m-d'), $row['employer']->key], $tag . 'insert');
+    $newer = $db->update($row, ['lastName' => 'Newer']);
+    same('StaleEntityError', raised(fn() => $db->update($row, ['lastName' => 'Lost'])), $tag . 'stale');
+    $db->delete($newer);
+    $one = $db->get('Employee', 1);
+    same('ServerError', raised(fn() => $db->saveMany('Employee', [[$one, ['salary' => 9]], [$newer, ['salary' => 9]]])), $tag . 'atomic');
+    same(1000, $db->get('Employee', 1)['salary'], $tag . 'rolled back');
+    same(2, count($db->saveMany('Employee', [[$one, ['salary' => 1000]], ['lastName' => 'Extra']])), $tag . 'saveMany');
+    same(6000, $db->compute('Employee', 'salary', 'sum', 'salary <= :1', [3000]), $tag . 'compute');
+    same(['Acme', 'Globex'], $db->distinct('Company', 'name'), $tag . 'distinct');
+    same([26, 'Employee 3'], [$db->call('Employee.headcount'), $db->callOn($db->get('Employee', 3), 'describe')], $tag . 'functions');
+    $r = $db->update($db->get('Employee', 1), ['photo' => $db->upload("\x89PNG\x00\xff", true)]);
+    same("\x89PNG\x00\xff", $db->fetchDeferred($r['photo']), $tag . 'blob round trip');
+    $db->deleteWhere('Employee', 'salary > :1', [20000]);
+    same(21, $db->query('Employee')->rowCount(), $tag . 'deleteWhere');
+    same('InterfaceError', raised(fn() => $db->deleteWhere('Employee', '')), $tag . 'empty deleteWhere');
+    same('NotSupportedError', raised(fn() => $db->beginTransaction()), $tag . 'transaction');
+
+    $file = sys_get_temp_dir() . '/orda-test-' . getmypid() . '.json';
+    foreach (range(1, 5) as $_) same(1, (new Connection($m[0], $login, new FileSession($file)))->get('Employee', 1)['ID'], $tag . 'shared session');
+    same('NoLicenseError', raised(fn() => new Connection($m[0], $login)), $tag . 'only two seats were taken');
+    $row = $db->get('Employee', 1);
+    $db->lock($row);
+    $other = new Connection($m[0], $login, new FileSession($file));
+    same('LockedError', raised(fn() => $other->update($other->get('Employee', 1), ['salary' => 5])), $tag . 'lock');
+    $other->logout();
+    same([], (new FileSession($file))->load(), $tag . 'logout');
+    same('AuthError', raised(fn() => (new Connection($m[0], ['name' => 'x', 'password' => 'no']))->get('Employee', 1)), $tag . 'bad password');
+    array_map('unlink', glob($file . '*'));
+    unset($db, $other, $st);
+    proc_terminate($proc);
+}
+echo $checks - $failed, "/$checks checks passed\n";
+exit($failed ? 1 : 0);
